@@ -1,6 +1,29 @@
-# bot_ultimate.py — ULTIMATE TRADING BOT v7.1 ADAPTIVE
+# bot_ultimate.py — ULTIMATE TRADING BOT v7.2 ADAPTIVE
 # Strategy: Yesterday's Low + Rebound + Sentiment + Regime Detection + Claude AI Market Analysis
 #
+# ============================================================================
+# v7.2 CHANGES (26.11.2026) — na bazie analizy 475 transakcji 03-11.2026:
+# ============================================================================
+#   ✅ BLOK EARNINGS SEKTOROWY — wyniki KTÓREJKOLWIEK spółki z portfela blokują
+#      BUY wszystkich (8 skorelowanych megacapów = jeden zakład; wyniki NVDA
+#      19.11 → AMD -16.9% następnego ranka). Env EARNINGS_SECTOR_BLOCK=true
+#   ✅ EARNINGS EXIT — pozycje zamykane po 15:30 NY w dniu wyników (sektorowo),
+#      niezależnie od TP/SL. Blok wejść nie chronił pozycji kupionych wcześniej
+#      (AAPL kupione pt 30.10, wyniki pn 02.11 — hold przez noc wyników)
+#   ✅ EARNINGS SEASON — opcjonalny env EARNINGS_SEASON_BLOCK="od:do[,od:do]"
+#      blokuje wszystkie BUY w całym oknie sezonu (odporne na niepewne daty)
+#   ✅ TP FLOOR — TP = max(ATR*mult, entry*TP_MIN_PCT%). ATR z barów 1-minutowych
+#      dawał mikro-cele +0.2-0.6% (39% TP!) przy trailing SL -3% → po pierwszych
+#      30 min sesji bot grał z PF 0.34. Env TP_MIN_PCT (domyślnie 1.0)
+#   ✅ FIX REASON — wejścia OPPORTUNISTIC logowane jako "opportunistic_entry"
+#      (dotąd fałszywie "dip_entry_yday_low+X%" — psuło każdą analizę arkusza)
+#   ✅ DIP_TOLERANCE_PCT domyślnie 0.0 — wejście wymaga ceny ≤ wczorajszego low.
+#      Dane Jul-Lis: wejścia realnie pod dołkiem PF 2.04 (+89pp), wejścia w
+#      strefie tolerancji +2% PF 0.93 (-16pp). UWAGA: env nadpisuje — ustaw
+#      DIP_TOLERANCE_PCT=0.0 w Railway, inaczej stare 2.0 dalej obowiązuje!
+#   ✅ TSLA WYLECIAŁA z domyślnych SYMBOLS — PF 0.81 na 56 transakcjach przez
+#      8 miesięcy, jedyna chronicznie stratna. UWAGA: env SYMBOLS nadpisuje!
+#   ✅ Daty earnings Q4/Q1 (sezon sty-lut 2027) — SZACUNKI do potwierdzenia
 # ============================================================================
 # v7.1 CHANGES (30.07.2026):
 # ============================================================================
@@ -107,6 +130,7 @@ class Config:
     # ATR-based exits
     atr_sl_multiplier: float
     atr_tp_multiplier: float
+    tp_min_pct: float    # v7.2: floor na TP w % od entry (ATR 1-min dawał mikro-cele)
     
     # Kept from v4
     max_trades_per_day: int
@@ -142,7 +166,9 @@ class Config:
 
 
 def load_config() -> Config:
-    symbols = os.getenv("SYMBOLS", "NVDA,AMD,MSFT,GOOGL,AAPL,TSLA,META,AMZN").replace(" ", "").split(",")
+    # v7.2: TSLA usunięta z domyślnych (PF 0.81 na 56 transakcjach, 8 miesięcy strat).
+    # UWAGA: env SYMBOLS nadpisuje tę listę — usuń TSLA też w Railway Variables!
+    symbols = os.getenv("SYMBOLS", "NVDA,AMD,MSFT,GOOGL,AAPL,META,AMZN").replace(" ", "").split(",")
     
     tf_str = os.getenv("TIMEFRAME_STR", "1Min")
     tf_minutes = int(re.search(r'\d+', tf_str).group()) if re.search(r'\d+', tf_str) else 1
@@ -152,14 +178,16 @@ def load_config() -> Config:
         max_pos_pct=float(os.getenv("MAX_POS_PCT", "0.95")),
         poll_seconds=int(os.getenv("POLL_SECONDS", "30")),
         
-        # v5.0
-        dip_tolerance_pct=float(os.getenv("DIP_TOLERANCE_PCT", "0.2")),
+        # v5.0 / v7.2: domyślnie 0.0 — wejście tylko przy cenie <= wczorajsze low
+        # (Jul-Lis 2026: wejścia pod dołkiem PF 2.04, w strefie tolerancji PF 0.93)
+        dip_tolerance_pct=float(os.getenv("DIP_TOLERANCE_PCT", "0.0")),
         rebound_threshold_pct=float(os.getenv("REBOUND_THRESHOLD_PCT", "0.1")),
         lookback_days=int(os.getenv("LOOKBACK_DAYS", "1")),
         rebound_bars=int(os.getenv("REBOUND_BARS", "5")),
         
         atr_sl_multiplier=float(os.getenv("ATR_SL_MULTIPLIER", "1.5")),
         atr_tp_multiplier=float(os.getenv("ATR_TP_MULTIPLIER", "3.0")),
+        tp_min_pct=float(os.getenv("TP_MIN_PCT", "1.0")),
         
         max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", "999")),
         min_volume=int(os.getenv("MIN_VOLUME", "1000")),
@@ -249,19 +277,25 @@ def can_trade_now() -> bool:
 # EARNINGS_BLOCK_DAYS (domyślnie 2) = ile dni PRZED datą wyników blokować BUY
 # (dzień wyników też jest blokowany).
 #
-# !!! DATY PONIŻEJ TO PLACEHOLDER — ZWERYFIKUJ na nasdaq.com/market-activity/
-# earnings i UZUPEŁNIAJ CO KWARTAŁ (albo nadpisz przez env EARNINGS_DATES) !!!
+# !!! UZUPEŁNIAJ CO KWARTAŁ (albo nadpisz przez env EARNINGS_DATES) !!!
+# Spółki ogłaszają daty ~3 tygodnie przed; sprawdzaj na ir.<spolka>.com albo
+# nasdaq.com/market-activity/earnings. Lekcja z października 2026: daty Q3
+# nie zostały wpisane → AMZN kupione w noc własnych wyników (-5.1%), AMD -16.9%
+# po wynikach NVDA. Przy EARNINGS_SECTOR_BLOCK=true każda data blokuje WSZYSTKIE.
 DEFAULT_EARNINGS_DATES: Dict[str, List[str]] = {
-    # Q2 2026 (sezon lipiec/sierpień) — DO WERYFIKACJI:
-    "MSFT":  ["2026-07-30"],
-    "META":  ["2026-07-30"],
-    "AAPL":  ["2026-07-31"],
-    "AMZN":  ["2026-07-31"],
-    "NVDA":  ["2026-08-26"],   # NVDA raportuje przesunięty kwartał (koniec sierpnia)
-    # TSLA / GOOGL / AMD — wyniki Q2 już za nami (22-28.07), dopisz daty Q3 w październiku
-    "TSLA":  [],
-    "GOOGL": [],
-    "AMD":   [],
+    # Q3 2026 (potwierdzone, już historyczne — przeszłe daty nie blokują):
+    # TSLA/META 21.10, MSFT/GOOGL 28.10, AMZN 29.10, AAPL 02.11, AMD 03.11, NVDA 19.11
+    #
+    # Sezon Q4 2026 / Q1 2027 — !!! SZACUNKI z typowego kalendarza, POTWIERDŹ
+    # w pierwszej połowie stycznia 2027 i popraw przez env EARNINGS_DATES !!!
+    "MSFT":  ["2027-01-26"],
+    "META":  ["2027-01-27"],
+    "TSLA":  ["2027-01-27"],   # nawet po usunięciu z SYMBOLS — nieszkodliwe
+    "AAPL":  ["2027-01-27"],
+    "GOOGL": ["2027-02-02"],
+    "AMZN":  ["2027-02-04"],
+    "AMD":   ["2027-02-02"],
+    "NVDA":  ["2027-02-24"],   # NVDA raportuje przesunięty kwartał (koniec lutego)
 }
 
 
@@ -303,6 +337,81 @@ def is_earnings_blocked(sym: str, earnings_dates: Dict[str, List[str]],
                 return True, f"wyniki {d_str} (za {delta} dni)"
     except Exception as e:
         logger.warning(f"EarningsFilter: błąd sprawdzania {sym}: {e}")
+    return False, ""
+
+
+# ============================================================================
+# v7.2: BLOK SEKTOROWY + EARNINGS EXIT + OKNO SEZONU
+# ============================================================================
+# Dane 03-11.2026: portfel to 8 skorelowanych megacapów — wyniki jednej spółki
+# gapują pozostałe (noc wyników NVDA 19.11 → AMD -16.9% na otwarciu 20.11).
+# Dlatego:
+#   sector_earnings_block() — wyniki KTÓREJKOLWIEK spółki blokują BUY wszystkich
+#   earnings_today()        — czy DZIŚ po sesji ktokolwiek raportuje (→ exit)
+#   load_earnings_season() / in_earnings_season() — opcjonalne twarde okno
+#     (env EARNINGS_SEASON_BLOCK="2027-01-25:2027-02-06" lub kilka po przecinku)
+
+def sector_earnings_block(symbols: List[str], earnings_dates: Dict[str, List[str]],
+                          block_days: int = 2) -> Tuple[bool, str]:
+    """Czy jakakolwiek spółka z listy ma wyniki w oknie [dziś, dziś+block_days]."""
+    for s in symbols:
+        blocked, reason = is_earnings_blocked(s, earnings_dates, block_days)
+        if blocked:
+            return True, f"{s}: {reason}"
+    return False, ""
+
+
+def earnings_today(symbols: List[str], earnings_dates: Dict[str, List[str]]) -> Tuple[bool, str]:
+    """Czy dziś (dzień sesyjny NY) po zamknięciu raportuje któraś spółka z listy."""
+    try:
+        import pytz
+        today_ny = datetime.now(pytz.timezone('America/New_York')).date()
+        for s in symbols:
+            for d_str in earnings_dates.get(s.upper(), []):
+                try:
+                    if datetime.strptime(d_str, "%Y-%m-%d").date() == today_ny:
+                        return True, f"{s} raportuje dziś po sesji ({d_str})"
+                except ValueError:
+                    continue
+    except Exception as e:
+        logger.warning(f"EarningsFilter: błąd earnings_today: {e}")
+    return False, ""
+
+
+def load_earnings_season() -> List[Tuple[datetime, datetime]]:
+    """Parsuje env EARNINGS_SEASON_BLOCK="YYYY-MM-DD:YYYY-MM-DD[,...]" → lista okien."""
+    ranges = []
+    raw = os.getenv("EARNINGS_SEASON_BLOCK", "").strip()
+    if not raw:
+        return ranges
+    for part in raw.split(","):
+        part = part.strip()
+        if ":" not in part:
+            continue
+        try:
+            a, b = part.split(":", 1)
+            d1 = datetime.strptime(a.strip(), "%Y-%m-%d").date()
+            d2 = datetime.strptime(b.strip(), "%Y-%m-%d").date()
+            ranges.append((d1, d2))
+        except ValueError:
+            logger.error(f"EarningsFilter: zły zakres w EARNINGS_SEASON_BLOCK: '{part}'")
+    if ranges:
+        logger.info(f"EarningsFilter: okna sezonowe aktywne: {ranges}")
+    return ranges
+
+
+def in_earnings_season(ranges) -> Tuple[bool, str]:
+    """Czy dziś (NY) mieści się w którymś oknie sezonu wyników."""
+    if not ranges:
+        return False, ""
+    try:
+        import pytz
+        today_ny = datetime.now(pytz.timezone('America/New_York')).date()
+        for d1, d2 in ranges:
+            if d1 <= today_ny <= d2:
+                return True, f"sezon wyników {d1}..{d2}"
+    except Exception as e:
+        logger.warning(f"EarningsFilter: błąd in_earnings_season: {e}")
     return False, ""
 
 
@@ -1297,16 +1406,28 @@ class AggressiveBot:
         self._opp_daily_spent: float = 0.0   # ile $ wydano na OPPORTUNISTIC dziś
         self._opp_daily_date: str = ""        # data resetu licznika
 
-        # v7.1: Filtr earnings
+        # v7.1/v7.2: Filtr earnings
         self.earnings_dates = load_earnings_dates()
         self.earnings_block_days = int(os.getenv("EARNINGS_BLOCK_DAYS", "2"))
-        
+        # v7.2: blok sektorowy (wyniki jednej spółki blokują BUY wszystkich)
+        self.earnings_sector = os.getenv("EARNINGS_SECTOR_BLOCK", "true").lower() == "true"
+        # v7.2: lista spółek obserwowanych pod kątem wyników = portfel + NVDA
+        # (detonator sektora nawet gdyby wyleciała z SYMBOLS)
+        self.earnings_watch = sorted(set(cfg.symbols) | {"NVDA"})
+        # v7.2: opcjonalne twarde okna sezonu wyników
+        self.earnings_season = load_earnings_season()
+        # v7.2: exit przed nocą wyników — od której godziny NY zamykać (15:30)
+        self.earnings_exit_enabled = os.getenv("EARNINGS_EXIT_ENABLED", "true").lower() == "true"
+
         self._load_entry_prices()
-        
-        logger.info(f"AggressiveBot v7.1 ADAPTIVE | Strategy: DIP BUYING + REGIME(QQQ) + CLAUDE AI + EARNINGS FILTER")
+
+        logger.info(f"AggressiveBot v7.2 ADAPTIVE | DIP(<=yday_low) + REGIME(QQQ) + CLAUDE AI + EARNINGS SECTOR BLOCK/EXIT")
         logger.info(f"Regime Detection: {'ON' if cfg.regime_enabled else 'OFF'} (proxy: QQQ)")
-        logger.info(f"Earnings Filter: blokada BUY {self.earnings_block_days} dni przed wynikami | "
+        logger.info(f"Earnings: blok {self.earnings_block_days} dni przed wynikami | "
+                    f"sektorowy: {'ON' if self.earnings_sector else 'OFF'} | "
+                    f"exit 15:30 NY: {'ON' if self.earnings_exit_enabled else 'OFF'} | "
                     f"daty: { {k: v for k, v in self.earnings_dates.items() if v} }")
+        logger.info(f"DIP_TOLERANCE_PCT={cfg.dip_tolerance_pct} | TP_MIN_PCT={cfg.tp_min_pct} | SYMBOLS={cfg.symbols}")
         logger.info(f"PDT Fix: GTC orders (stop-lossy działają przez noc!)")
 
     def _load_entry_prices(self):
@@ -1314,6 +1435,15 @@ class AggressiveBot:
             entry = self.db.get_entry_price(sym)
             if entry:
                 self.entry_price[sym] = entry
+
+    def _tp_for(self, entry: float, atr_val: float) -> float:
+        """
+        v7.2: TP z floorem. ATR liczony z barów 1-minutowych dawał cele +0.2-0.6%
+        (39% wszystkich TP w Jul-Lis 2026) przy trailing SL -3% — odwrócony
+        risk/reward. Floor gwarantuje cel >= TP_MIN_PCT% od entry.
+        """
+        return entry + max(atr_val * self.cfg.atr_tp_multiplier,
+                           entry * self.cfg.tp_min_pct / 100.0)
 
     def fetch_historical_low(self, sym: str) -> Optional[float]:
         try:
@@ -1512,7 +1642,7 @@ class AggressiveBot:
             entry = self.entry_price.get(sym)
         
         if entry and atr_val > 0:
-            tp_price = entry + (atr_val * self.cfg.atr_tp_multiplier)
+            tp_price = self._tp_for(entry, atr_val)   # v7.2: TP z floorem
             sl_price = entry - (atr_val * self.cfg.atr_sl_multiplier)
         else:
             tp_price = sl_price = None
@@ -1569,10 +1699,20 @@ class AggressiveBot:
             if sold_today:
                 logger.info(f"{sym} | ⛔ PDT: sprzedany dziś — pomijam BUY do jutra")
 
-            # v7.1: FILTR EARNINGS — nie otwieraj pozycji przed wynikami spółki
-            # (gap overnight przelatuje przez każdy software'owy SL)
-            earnings_block, earnings_reason = is_earnings_blocked(
-                sym, self.earnings_dates, self.earnings_block_days)
+            # v7.1/v7.2: FILTR EARNINGS — nie otwieraj pozycji przed wynikami
+            # (gap overnight przelatuje przez każdy software'owy SL).
+            # v7.2: sektorowo — wyniki JAKIEJKOLWIEK spółki z portfela blokują
+            # wszystkie BUY (19.11 wyniki NVDA → AMD -16.9% rano 20.11).
+            if self.earnings_sector:
+                earnings_block, earnings_reason = sector_earnings_block(
+                    self.earnings_watch, self.earnings_dates, self.earnings_block_days)
+            else:
+                earnings_block, earnings_reason = is_earnings_blocked(
+                    sym, self.earnings_dates, self.earnings_block_days)
+            if not earnings_block:
+                season_block, season_reason = in_earnings_season(self.earnings_season)
+                if season_block:
+                    earnings_block, earnings_reason = True, season_reason
             if earnings_block:
                 logger.info(f"{sym} | 📊 EARNINGS BLOCK: {earnings_reason} — pomijam BUY")
 
@@ -1684,13 +1824,20 @@ class AggressiveBot:
                 if qty > 0:
                     self.last_trade[sym] = time.time()
                     action = "BUY"
-                    reason = f"crash_buy_{self.cfg.crash_buy_pct*100:.0f}pct" if buy_mode == "CRASH_BUY" else f"dip_entry_yday_low+{self.cfg.dip_tolerance_pct}%"
+                    # v7.2: każdy tryb wejścia dostaje własny reason — dotąd
+                    # OPPORTUNISTIC logował się jako dip_entry i psuł analizy
+                    if buy_mode == "CRASH_BUY":
+                        reason = f"crash_buy_{self.cfg.crash_buy_pct*100:.0f}pct"
+                    elif buy_mode == "OPPORTUNISTIC":
+                        reason = "opportunistic_entry"
+                    else:
+                        reason = f"dip_entry_yday_low+{self.cfg.dip_tolerance_pct}%"
 
                     if buy_mode in ("OPPORTUNISTIC", "CRASH_BUY"):
                         tp_log = price * (1 + self.cfg.opp_tp_pct / 100)
                         sl_log = price * (1 - self.cfg.opp_sl_pct / 100)
                     else:
-                        tp_log = price + atr_val * self.cfg.atr_tp_multiplier
+                        tp_log = self._tp_for(price, atr_val)   # v7.2: floor
                         sl_log = price - atr_val * self.cfg.atr_sl_multiplier
                     logger.info(
                         f"{sym} | 🎯 BUY {qty:.4f} @${price:.2f} | {buy_mode} ({buy_pct*100:.0f}%) | "
@@ -1708,7 +1855,7 @@ class AggressiveBot:
                             tp_price = entry * (1 + self.cfg.opp_tp_pct / 100)
                             sl_price = entry * (1 - self.cfg.opp_sl_pct / 100)
                         elif atr_val > 0:
-                            tp_price = entry + (atr_val * self.cfg.atr_tp_multiplier)
+                            tp_price = self._tp_for(entry, atr_val)   # v7.2: floor
                             sl_price = entry - (atr_val * self.cfg.atr_sl_multiplier)
                         cash -= qty * price
                         # Zaktualizuj dzienny licznik OPPORTUNISTIC
@@ -1765,6 +1912,26 @@ class AggressiveBot:
                         f"{sym} | 📉 CRASH MODE — sprzedaję stratną pozycję "
                         f"P/L: {pnl_now:+.2f}%")
 
+            # ----------------------------------------------------------------
+            # v7.2: EARNINGS EXIT — nie trzymaj pozycji przez noc wyników.
+            # Blok wejść nie chroni pozycji kupionych wcześniej (AAPL kupione
+            # w piątek 30.10, wyniki w poniedziałek 02.11 — przecieka przez
+            # każde okno bloku). Sektorowo: wyniki którejkolwiek obserwowanej
+            # spółki po dzisiejszej sesji → zamknij WSZYSTKIE pozycje po 15:30 NY.
+            # ----------------------------------------------------------------
+            earnings_exit = False
+            if self.earnings_exit_enabled:
+                watch = self.earnings_watch if self.earnings_sector else [sym]
+                etoday, ereason = earnings_today(watch, self.earnings_dates)
+                if etoday:
+                    import pytz
+                    now_ny = datetime.now(pytz.timezone('America/New_York'))
+                    if (now_ny.hour, now_ny.minute) >= (15, 30):
+                        earnings_exit = True
+                        logger.warning(
+                            f"{sym} | 📊 EARNINGS EXIT — {ereason}, zamykam przed nocą "
+                            f"wyników | P/L: {pnl_now:+.2f}%")
+
             # PDT PROTECTION: Nie sprzedawaj tego samego dnia co kupiłeś
             # Sprawdzamy DB + orders Alpaca (na wypadek restartu bota gdy DB pusta)
             pdt_block = self.db.bought_today(sym)
@@ -1792,14 +1959,22 @@ class AggressiveBot:
                 except Exception as e:
                     logger.warning(f"{sym} PDT Alpaca check błąd: {e}")
 
-            if pdt_block and (tp_hit or sl_hit):
+            if pdt_block and (tp_hit or sl_hit or earnings_exit):
                 logger.info(
                     f"{sym} | ⏳ PDT HOLD - kupione dziś, czekam do jutra | "
                     f"P/L: {pnl_now:+.2f}% | market={market_mode}")
+                if earnings_exit:
+                    # Nie powinno się zdarzyć (BUY blokowany w dni wyników),
+                    # ale gdyby: zaloguj wyraźnie, że pozycja idzie w noc wyników
+                    logger.error(f"{sym} | ⚠️ PDT blokuje EARNINGS EXIT — pozycja "
+                                 f"zostaje na noc wyników!")
 
-            if (tp_hit or sl_hit) and cooled and not pdt_block:
+            if (tp_hit or sl_hit or earnings_exit) and cooled and not pdt_block:
                 action = "SELL"
-                reason = "take_profit" if tp_hit else "stop_loss"
+                if earnings_exit and not tp_hit and not sl_hit:
+                    reason = "earnings_exit"
+                else:
+                    reason = "take_profit" if tp_hit else "stop_loss"
                 if market_mode == MarketAnalyzer.MODE_CRASH and pnl_now < 0:
                     reason = "crash_exit"
 
@@ -1897,7 +2072,7 @@ class AggressiveBot:
 
     def run(self):
         logger.info("="*60)
-        logger.info("ADAPTIVE BOT v7.0 - DIP BUYING + REGIME DETECTION + CLAUDE AI")
+        logger.info("ADAPTIVE BOT v7.2 - DIP BUYING + REGIME(QQQ) + EARNINGS SECTOR BLOCK/EXIT")
         logger.info("="*60)
         logger.info(f"Strategy: Buy at yesterday's low + {self.cfg.dip_tolerance_pct}% when rebounding")
         logger.info(f"Regime Detection: {'ENABLED' if self.cfg.regime_enabled else 'DISABLED'}")
@@ -1952,7 +2127,7 @@ class AggressiveBot:
 # ============================================================================
 def main():
     print("="*60)
-    print("ADAPTIVE TRADING BOT v7.0")
+    print("ADAPTIVE TRADING BOT v7.2")
     print("Strategy: Dip Buying + Regime Detection + ML")
     print("="*60)
     
