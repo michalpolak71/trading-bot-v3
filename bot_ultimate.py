@@ -1,4 +1,4 @@
-# bot_ultimate.py — ULTIMATE TRADING BOT v7.2 ADAPTIVE
+# bot_ultimate.py — ULTIMATE TRADING BOT v7.2.1 ADAPTIVE
 # Strategy: Yesterday's Low + Rebound + Sentiment + Regime Detection + Claude AI Market Analysis
 #
 # ============================================================================
@@ -782,8 +782,15 @@ class RegimeDetector:
             return False
         
         # HIGH VOLATILITY
-        if vix_proxy > 30:
-            self._last_reason = f"🛑 HIGH VOL: VIX proxy={vix_proxy:.1f}"
+        # v7.2.1: próg z env (domyślnie 45, było sztywne 30). Po zmianie proxy
+        # SPY->QQQ stary próg blokował handel tygodniami: zmienność zrealizowana
+        # QQQ po listopadowym krachu siedzi w oknie ~40 sesji do połowy stycznia,
+        # a przewaga strategii (dipy pod wczorajszym low) powstaje właśnie przy
+        # podwyższonej zmienności. Ochroną przed krachem pozostaje bramka BEAR
+        # (EMA20<EMA50 + trend 5d) oraz walidator buy_signal.
+        vol_threshold = float(os.getenv("REGIME_VIX_THRESHOLD", "45"))
+        if vix_proxy > vol_threshold:
+            self._last_reason = f"🛑 HIGH VOL: VIX proxy={vix_proxy:.1f} (próg {vol_threshold:.0f})"
             logger.warning(f"RegimeDetector: HIGH VOLATILITY | {self._last_reason}")
             self._last_regime = False
             self._last_check = now
